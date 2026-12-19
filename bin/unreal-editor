@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+engine_dir=${UNREAL_ENGINE_DIR:-"$HOME/app/Linux_Unreal_Engine_5.8.3/Engine"}
+editor="$engine_dir/Binaries/Linux/UnrealEditor"
+repo_dir="$HOME/Work/unreal-wayland-fix"
+fix_dir="$repo_dir"
+helper="$repo_dir/lib/libue-wayland-fix.so"
+
+if [[ ! -f $editor || ! -x $editor ]]; then
+    printf 'UnrealEditor executable not found: %s\nSet UNREAL_ENGINE_DIR to the Engine directory.\n' "$editor" >&2
+    exit 1
+fi
+
+if [[ ! -f $helper || ! -r $helper ]]; then
+    printf 'Wayland helper not found or unreadable: %s\nBuild and install it using the README.\n' "$helper" >&2
+    exit 1
+fi
+
+export SDL_VIDEODRIVER=wayland
+export SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY=1
+
+# Match Slate's startup DPI to the focused output without moving the window.
+if [[ -z ${SDL_VIDEO_DISPLAY_PRIORITY:-} && -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] &&
+   output=$(hyprctl -j monitors 2>/dev/null | jq -er 'first(.[] | select(.focused == true) | .name | strings | select(test("^[A-Za-z0-9_.-]+$")))' 2>/dev/null); then
+    export SDL_VIDEO_DISPLAY_PRIORITY="$output"
+fi
+
+args=("$@")
+if [[ ${UNREAL_SKIP_TUTORIAL:-1} != 0 && -f $fix_dir/tutorial-crash-project && -r $fix_dir/tutorial-crash-project ]] &&
+   IFS= read -r affected_project < "$fix_dir/tutorial-crash-project"; then
+    project=${1:-}
+    project_option=
+    disable_index=
+    for i in "${!args[@]}"; do
+        arg=${args[i]}
+        case ${arg,,} in
+            -project=*)
+                if [[ -z $project_option ]]; then
+                    project_option=${arg#*=}
+                fi
+                ;;
+            -disableplugins=*)
+                if [[ -z $disable_index ]]; then
+                    disable_index=$i
+                fi
+                ;;
+        esac
+    done
+    project=${project_option:-$project}
+
+    if [[ ${project,,} == *.uproject && $project -ef $affected_project ]]; then
+        # Unreal reads the first DisablePlugins list, so merge into it if present.
+        if [[ -z $disable_index ]]; then
+            args+=(-DisablePlugins=InEditorDocumentation)
+        else
+            plugins=${args[disable_index]#*=}
+            if [[ ,${plugins,,}, != *,ineditordocumentation,* ]]; then
+                args[disable_index]="-DisablePlugins=${plugins:+$plugins,}InEditorDocumentation"
+            fi
+        fi
+    fi
+fi
+
+export LD_PRELOAD="$helper${LD_PRELOAD:+:$LD_PRELOAD}"
+exec "$editor" "${args[@]}"
