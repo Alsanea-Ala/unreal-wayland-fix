@@ -3,6 +3,7 @@
 #include <link.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <SDL3/SDL.h>
 
@@ -60,17 +61,60 @@ static bool uses_local_mouse(SDL_Window *window)
 }
 
 #if defined(__x86_64__)
-// Only this SlateCore build has the FHittestGrid layout used below.
+typedef struct {
+    const char *name;
+    const unsigned char *build_id;
+    size_t build_id_size;
+    size_t native_window_offset;
+    size_t grid_origin_offset;
+    size_t grid_offset_offset;
+    size_t grid_dimensions_offset;
+} SlateProfile;
+
+static const unsigned char ue_583_build_id[] = {
+    0xa2,0xbd,0xd7,0x3e,0x12,0xab,0xeb,0x6e,0x46,0xdd,
+    0x46,0xb1,0x23,0x16,0x44,0x40,0xf6,0x13,0xa4,0xdc
+};
+
+static const unsigned char ue_590_build_id[] = {
+    0x8d,0x8d,0xdf,0x3f,0x48,0x00,0x60,0x58,0x3e,0xee,
+    0xc1,0x28,0x97,0xe0,0x0e,0x9c,0x1a,0xd5,0x97,0x67
+};
+
+static const SlateProfile slate_profiles[] = {
+    {
+        .name = "UE 5.8.3",
+        .build_id = ue_583_build_id,
+        .build_id_size = sizeof(ue_583_build_id),
+        .native_window_offset = 0x598,
+        .grid_origin_offset = 0xc8,
+        .grid_offset_offset = 0xd0,
+        .grid_dimensions_offset = 0xd8,
+    },
+    {
+        .name = "UE 5.9.0",
+        .build_id = ue_590_build_id,
+        .build_id_size = sizeof(ue_590_build_id),
+        .native_window_offset = 0x5a0,
+        .grid_origin_offset = 0xc8,
+        .grid_offset_offset = 0xd0,
+        .grid_dimensions_offset = 0xd8,
+    },
+};
+
+typedef struct {
+    void *base;
+    const SlateProfile *profile;
+    const SlateProfile *matched;
+} SlateBuildQuery;
+
 static int match_slate_build(struct dl_phdr_info *object, size_t size, void *base)
 {
     (void)size;
-    if ((void *)object->dlpi_addr != base)
+    SlateBuildQuery *query = base;
+    if ((void *)object->dlpi_addr != query->base)
         return 0;
 
-    static const unsigned char build_id[] = {
-        0xa2,0xbd,0xd7,0x3e,0x12,0xab,0xeb,0x6e,0x46,0xdd,
-        0x46,0xb1,0x23,0x16,0x44,0x40,0xf6,0x13,0xa4,0xdc
-    };
     for (int i = 0; i < object->dlpi_phnum; ++i) {
         const ElfW(Phdr) *segment = &object->dlpi_phdr[i];
         if (segment->p_type != PT_NOTE)
@@ -86,13 +130,30 @@ static int match_slate_build(struct dl_phdr_info *object, size_t size, void *bas
             if (names + data > (size_t)(end - p))
                 break;
             if (note.n_type == NT_GNU_BUILD_ID && note.n_namesz == 4 &&
-                note.n_descsz == sizeof(build_id) && !memcmp(p, "GNU", 4) &&
-                !memcmp(p + names, build_id, sizeof(build_id)))
+                note.n_descsz == query->profile->build_id_size && !memcmp(p, "GNU", 4) &&
+                !memcmp(p + names, query->profile->build_id, query->profile->build_id_size)) {
+                query->matched = query->profile;
                 return 1;
+            }
             p += names + data;
         }
     }
     return 0;
+}
+
+static const SlateProfile *find_slate_profile(void *base)
+{
+    for (size_t i = 0; i < sizeof(slate_profiles) / sizeof(slate_profiles[0]); ++i) {
+        SlateBuildQuery query = {
+            .base = base,
+            .profile = &slate_profiles[i],
+            .matched = NULL,
+        };
+        dl_iterate_phdr(match_slate_build, &query);
+        if (query.matched)
+            return query.matched;
+    }
+    return NULL;
 }
 
 typedef struct { float x, y; } SlatePoint;
@@ -122,12 +183,23 @@ bool slate_mouse_within(void *window, SlatePoint cursor)
     static SDL_Window *(*get_handle)(const void *);
     static const void *linux_window_vptr;
     static bool (*set_area)(void *, const SlatePoint *, const SlatePoint *, const SlatePoint *);
+    static const SlateProfile *profile;
+
+    if (getenv("UE_WAYLAND_SLATE") &&
+        strcmp(getenv("UE_WAYLAND_SLATE"), "off") == 0) {
+        if (!within)
+            within = dlsym(RTLD_NEXT, SLATE_WITHIN);
+        return within && within(window, cursor);
+    }
+
     if (!within) {
         within = dlsym(RTLD_NEXT, SLATE_WITHIN);
         Dl_info info;
         void *core = dlopen("libUnrealEditor-SlateCore.so", RTLD_NOW | RTLD_NOLOAD);
-        if (core && dladdr(dlsym(core, "_ZN7SWindow14GetHittestGridEv"), &info) &&
-            dl_iterate_phdr(match_slate_build, info.dli_fbase)) {
+        if (core && dladdr(dlsym(core, "_ZN7SWindow14GetHittestGridEv"), &info))
+            profile = find_slate_profile(info.dli_fbase);
+
+        if (profile) {
             get_grid = dlsym(core, "_ZN7SWindow14GetHittestGridEv");
             get_origin = dlsym(core, "_ZNK7SWindow19GetPositionInScreenEv");
             set_origin = dlsym(core, "_ZN7SWindow23SetCachedScreenPositionEN2UE5Slate27FDeprecateVector2DParameterE");
@@ -136,16 +208,20 @@ bool slate_mouse_within(void *window, SlatePoint cursor)
             if (table)
                 linux_window_vptr = table + 2 * sizeof(void *);
             set_area = dlsym(core, "_ZN12FHittestGrid14SetHittestAreaERKN2UE5Slate27FDeprecateVector2DParameterES4_S4_");
+            if (getenv("UE_WAYLAND_DEBUG") && strcmp(getenv("UE_WAYLAND_DEBUG"), "0") != 0)
+                fprintf(stderr, "UE Wayland: enabled Slate profile %s\n", profile->name);
+        } else if (getenv("UE_WAYLAND_DEBUG") && strcmp(getenv("UE_WAYLAND_DEBUG"), "0") != 0) {
+            fprintf(stderr, "UE Wayland: no verified Slate profile; using SDL fixes only\n");
         }
         if (core)
             dlclose(core);
     }
     SDL_Window *focus = SDL_GetMouseFocus();
     bool focused_popup = false;
-    if (is_popup(focus) && get_handle && linux_window_vptr && set_origin && get_origin) {
+    if (is_popup(focus) && profile && get_handle && linux_window_vptr && set_origin && get_origin) {
         // SWindow::NativeWindow in the build checked above; hit testing can visit several windows.
         void *native, *vptr = NULL;
-        memcpy(&native, (char *)window + 0x598, sizeof(native));
+        memcpy(&native, (char *)window + profile->native_window_offset, sizeof(native));
         if (native)
             memcpy(&vptr, native, sizeof(vptr));
         SlatePoint actual;
@@ -168,10 +244,10 @@ bool slate_mouse_within(void *window, SlatePoint cursor)
     // A cached paint can leave the root grid at its previous desktop origin after a move.
     unsigned char *grid = get_grid(window);
     SlatePoint old_origin, offset, dimensions;
-    memcpy(&old_origin, grid + 0xc8, sizeof(old_origin));
+    memcpy(&old_origin, grid + profile->grid_origin_offset, sizeof(old_origin));
     if (old_origin.x != origin.x || old_origin.y != origin.y) {
-        memcpy(&offset, grid + 0xd0, sizeof(offset));
-        memcpy(&dimensions, grid + 0xd8, sizeof(dimensions));
+        memcpy(&offset, grid + profile->grid_offset_offset, sizeof(offset));
+        memcpy(&dimensions, grid + profile->grid_dimensions_offset, sizeof(dimensions));
         set_area(grid, &origin, &dimensions, &offset);
     }
     return inside;
@@ -187,7 +263,7 @@ static void sync_toplevel_origin(SDL_Window *window)
         !SDL_GetWindowPosition(window, &x, &y) || (x == 0 && y == 0))
         return;
 
-    // shortcut: UE 5.8.3 resets Slate's origin to zero on reshapes; repair it after the caller returns.
+    // shortcut: Unreal resets Slate's origin to zero on reshapes; repair it after the caller returns.
     SDL_Event moved = { .window = {
         .type = SDL_EVENT_WINDOW_MOVED,
         .windowID = SDL_GetWindowID(window),
@@ -236,7 +312,7 @@ SDL_Window *SDL_CreateWindowWithProperties(SDL_PropertiesID props)
     if (!window ||
         !dladdr((void *)create, &provider) ||
         !strstr(provider.dli_fname, "/libUnrealEditor-ApplicationCore.so") ||
-        SDL_GetVersion() != SDL_VERSIONNUM(3, 4, 4))
+        SDL_GetVersion() < SDL_VERSIONNUM(3, 0, 0))
         return window;
 
     if (!driver || strcmp(driver, "wayland") != 0)
@@ -429,7 +505,7 @@ SDL_MouseButtonFlags SDL_GetGlobalMouseState(float *x, float *y)
 
     SDL_Window *focus = SDL_GetMouseFocus();
 
-    // shortcut: this UE build caches parentless toasts at (0,0); drop SDL's synthetic output origin until Slate and SDL agree.
+    // shortcut: parentless toasts can cache at (0,0); drop SDL's synthetic output origin until Slate and SDL agree.
     if (uses_local_mouse(focus))
         return SDL_GetMouseState(x, y);
 

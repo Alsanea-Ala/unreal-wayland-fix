@@ -2,7 +2,7 @@
 
 Run Unreal Editor on native Wayland with `SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY=1`. The launcher uses the focused Hyprland output to choose SDL's startup display when it can, which helps Slate pick the right startup DPI. The helper fixes incorrectly sized warning dialogs, makes **Dismiss** usable, and repairs Slate's cached position for regular editor windows when clicks miss near the edges.
 
-Tested on **Unreal Engine 5.8.3, changelist 58210709, bundled SDL 3.4.4**, on Hyprland at 1.6× display scale. The helper is specific to this setup. It does not patch Unreal Engine files. It does not fix a submenu that Unreal places to the left of its parent menu, which can still overlap the parent; see [Submenus can overlap their parent menu](#submenus-can-overlap-their-parent-menu).
+Tested on **Unreal Engine 5.8.3 and 5.9.0 with bundled SDL 3.4.4**, on Hyprland at 1.6× display scale. SDL/Wayland fixes apply to other Unreal builds using SDL3. Slate hit-test repair only enables for verified x86-64 build profiles. Builds using SDL2 need a separate adapter. It does not patch Unreal Engine files. It does not fix a submenu that Unreal places to the left of its parent menu, which can still overlap the parent; see [Submenus can overlap their parent menu](#submenus-can-overlap-their-parent-menu).
 
 ## Setup
 
@@ -11,11 +11,11 @@ Run the commands in Bash from this repo. You need a Linux Unreal Engine installa
 ### 1. Locate Unreal and check the version
 
 ```bash
-engine="$HOME/app/Linux_Unreal_Engine_5.8.3/Engine"
+engine="/path/to/Engine"
 cat "$engine/Build/Build.version"
 ```
 
-Set `engine` to your installation's `Engine` directory if it differs. Check for `MajorVersion: 5`, `MinorVersion: 8`, `PatchVersion: 3`, and `Changelist: 58210709`. Check for SDL 3.4.4 in the bundled `SDL_version.h` or the editor's startup log. The helper checks the SDL version, video driver, and library name at runtime; it does not check the Unreal changelist. Other builds and compositors are untested.
+Set `engine` to your installation's `Engine` directory. Check that the bundled SDL is SDL3. The helper checks the SDL version, video driver, and library name at runtime. Other builds receive generic SDL/Wayland fixes; Slate hit-test repair requires a verified build profile.
 
 ### 2. Build the helper
 
@@ -27,7 +27,7 @@ gcc -std=c11 -Wall -Wextra -Werror -O2 -fPIC -shared \
 nm -D --defined-only lib/libue-wayland-fix.so
 ```
 
-The export list should contain `SDL_CreateWindowWithProperties`, `SDL_GetGlobalMouseState`, `SDL_RaiseWindow`, `SDL_SetWindowMinimumSize`, `SDL_SetWindowSize`, and `SDL_ShowWindow`. Build against the headers in your Unreal installation, since the helper interposes on Unreal's bundled SDL.
+The export list should contain `SDL_CreateWindowWithProperties`, `SDL_GetGlobalMouseState`, `SDL_PollEvent`, `SDL_RaiseWindow`, `SDL_SetWindowMinimumSize`, `SDL_SetWindowPosition`, `SDL_SetWindowSize`, and `SDL_ShowWindow`. Build against the headers in your Unreal installation, since the helper interposes on Unreal's bundled SDL.
 
 ### 3. Back up and install
 
@@ -73,6 +73,7 @@ Keep the printed backup path. If your Unreal installation is in a different loca
 1. Look for `Using SDL video driver 'wayland'` in the startup log. On Hyprland, `hyprctl -j clients` should report `"xwayland": false` for the editor.
 2. Open the File menu, choose a menu item, open the Content Drawer, and try toolbar buttons near the right and bottom edges.
 3. If the project produces **Missing Project Settings!** warnings, move the pointer across them and click **Dismiss** on each. The helper logs `UE Wayland dialog workaround: fixed bounds ...` when it first applies equal bounds to a matching window.
+4. On UE 5.9.0, open a Color Picker and test the color wheel, sliders, numeric fields, eyedropper, **OK**, and **Cancel**.
 
 The tested project registered clicks on both warning windows and closed them. The two windows may still overlap because Hyprland places them. If your Hyprland config has a window-move binding, you can use it to try moving a warning aside. On the test machine, that binding was **Super + left drag**; dragging the warning itself was not verified.
 
@@ -97,7 +98,7 @@ PY
 
 **Confirmed at 1.6×:** a mouse click on **OK** in the revision-control dialog reached the same `SButton` on press and release. Unreal logged `Message dialog closed, result: Ok`. Before the fix, SDL and Slate agreed on the window origin `(-1600, 0)`, but the widget grid used `(0, 0)` and found no widget. After the fix the grid used the live window origin and found OK at `(605.5, 149)` within the dialog. These coordinates describe the test; they are not configuration values.
 
-The grid correction is limited to x86-64 SlateCore build ID `a2bdd73e12abeb6e46dd46b123164440f613a4dc`. For a marked top-level window under mouse focus, the helper checks that SDL and Slate agree on the origin before updating a stale root grid. It preserves the grid dimensions and window offset.
+The grid correction uses verified x86-64 SlateCore profiles. UE 5.8.3 uses build ID `a2bdd73e12abeb6e46dd46b123164440f613a4dc`; UE 5.9.0 uses `8d8ddf3f480060583eeec12897e00e9c1ad59767`. For a marked top-level window under mouse focus, the helper checks that SDL and Slate agree on the origin before updating a stale root grid. It preserves the grid dimensions and window offset. Unknown builds keep the generic SDL fixes and skip private Slate memory access.
 
 The Modeling Mode gear menu exposed a different mismatch at 1.6×: SDL placed the popup at desktop `y=978`, but Slate's window and grid both used `y=1041`. Pointer motion at local `y=146.8` hit `y=83.8`. For the focused native popup, the helper now sums SDL's parent-relative positions through the top-level window and corrects Slate's cached origin before testing the window bounds. The one-pixel rounding tolerance still applies. Live hover and submenu click verification on this build are pending.
 
@@ -170,10 +171,12 @@ This skips automatic flag injection for that launch and keeps native Wayland and
 ## How the helper works
 
 - The launcher loads `libue-wayland-fix.so` only for Unreal and prepends it to any existing `LD_PRELOAD`. It preserves a nonempty `SDL_VIDEO_DISPLAY_PRIORITY`.
-- `SDL_CreateWindowWithProperties` marks affected Wayland windows when the SDL version is 3.4.4 and the original SDL entry point comes from `libUnrealEditor-ApplicationCore.so`. It also restores SDL's popup display constraint for Wayland menu and tooltip windows, which Unreal disables. `SDL_SetWindowSize` pins matching 1×1-at-creation dialogs to their intended size using equal minimum and maximum bounds.
+- `SDL_CreateWindowWithProperties` marks affected Wayland windows when SDL3 is active and the original SDL entry point comes from `libUnrealEditor-ApplicationCore.so`. It also restores SDL's popup display constraint for Wayland menu and tooltip windows, which Unreal disables. `SDL_SetWindowSize` pins matching 1×1-at-creation dialogs to their intended size using equal minimum and maximum bounds.
 - `SDL_SetWindowPosition` ignores popup requests within one logical pixel of the last accepted request. Fractional display scaling can otherwise make Unreal alternate the popup position and visibly waggle the menu.
 - For Vulkan top-level windows, including modals and floating editors, the helper queues a move event when SDL reports a nonzero origin after a show, resize, or zero-position request. Unreal resets its cached origin to zero on Wayland moves and reshapes, but uses the global SDL cursor to hit-test widgets. The event updates Slate's cache without moving the window. Popup menus and tooltips retain their parent-relative positioning. The parentless utility dialogs below keep their local-coordinate workaround instead.
 - For marked, parentless utility dialogs only, `SDL_GetGlobalMouseState` returns window-local coordinates for hit testing, and `SDL_RaiseWindow` suppresses activation requests that can make the warnings repeatedly steal focus from each other.
+
+Set `UE_WAYLAND_SLATE=off` to disable private Slate hooks while retaining SDL fixes. Set `UE_WAYLAND_DEBUG=1` to log the selected Slate profile or the generic fallback.
 
 ## Roll back
 

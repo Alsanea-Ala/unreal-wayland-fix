@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Unreal Engine 5.8.3 (Wayland)
+Name=Unreal Engine (Wayland)
 Comment=Launch Unreal Editor on native Wayland
 Exec="/absolute/path/to/repo/bin/unreal-editor" %f
 TryExec=/absolute/path/to/repo/bin/unreal-editor

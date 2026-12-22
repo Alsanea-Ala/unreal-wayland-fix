@@ -1,7 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-engine_dir=${UNREAL_ENGINE_DIR:-"$HOME/app/Linux_Unreal_Engine_5.8.3/Engine"}
+engine_dir=${UNREAL_ENGINE_DIR:-}
+if [[ -z $engine_dir ]]; then
+    mapfile -t engines < <(printf '%s\n' "$HOME"/app/Linux_Unreal_Engine_*/Engine | sort -V)
+    for candidate in "${engines[@]}"; do
+        if [[ -x $candidate/Binaries/Linux/UnrealEditor ]]; then
+            engine_dir=$candidate
+        fi
+    done
+fi
+
+if [[ -z $engine_dir ]]; then
+    printf 'Unreal Engine directory not found. Set UNREAL_ENGINE_DIR to the Engine directory.\n' >&2
+    exit 1
+fi
+
 editor="$engine_dir/Binaries/Linux/UnrealEditor"
 repo_dir="$HOME/Work/unreal-wayland-fix"
 fix_dir="$repo_dir"
