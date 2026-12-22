@@ -457,10 +457,25 @@ bool SDL_SetWindowPosition(SDL_Window *window, int x, int y)
     if (!set_position)
         return false;
 
+    SDL_PropertiesID props = is_popup(window) ? SDL_GetWindowProperties(window) : 0;
+    if (props) {
+        const Sint64 requested_x =
+            SDL_GetNumberProperty(props, REQUESTED_X, INT64_MIN);
+        const Sint64 requested_y =
+            SDL_GetNumberProperty(props, REQUESTED_Y, INT64_MIN);
+
+        // Fractional scale can make Unreal alternate a popup by one logical pixel.
+        if (requested_x != INT64_MIN && requested_y != INT64_MIN) {
+            const Sint64 dx = (Sint64)x - requested_x;
+            const Sint64 dy = (Sint64)y - requested_y;
+            if (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1)
+                return true;
+        }
+    }
+
     const bool moved = set_position(window, x, y);
 
     if (moved && is_popup(window)) {
-        SDL_PropertiesID props = SDL_GetWindowProperties(window);
         SDL_SetNumberProperty(props, REQUESTED_X, x);
         SDL_SetNumberProperty(props, REQUESTED_Y, y);
     } else if (x == 0 && y == 0) {
